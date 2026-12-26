@@ -5,12 +5,25 @@ Gpio getCommsLedPin() { return Gpio::Unassigned; }
 Gpio getRunningLedPin() { return Gpio::Unassigned; }
 Gpio getWarningLedPin() { return Gpio::Unassigned; }
 
+static void customBoardInitHardware() {
+	// Déverrouillage matériel des buffers U8/U14/U19 (PE8 / GLOBAL_ENABLE actif bas)
+	palSetPadMode(GPIOE, 8, PAL_MODE_OUTPUT_PUSHPULL);
+	palClearPad(GPIOE, 8);
+}
+
 static void customBoardDefaultConfiguration() {
+	// Référence ADC (U26 REF3030 = 3.0 V) et ponts diviseurs matériels
+	engineConfiguration->adcVcc = 3.0f;
+	engineConfiguration->analogInputDividerCoefficient = 1.705f; // 4.7k / (10k || 20k) sur MAP & TPS
+	engineConfiguration->vbattDividerCoeff = (20.0f + 4.7f) / 4.7f; // 20k / 4.7k sur VBAT
+
 	// Capteurs analogiques
 	engineConfiguration->map.sensor.hwChannel = EFI_ADC_10; // PC0
 	engineConfiguration->tps1_1AdcChannel = EFI_ADC_12;     // PC2
 	engineConfiguration->clt.adcChannel = EFI_ADC_9;        // PB1
+	engineConfiguration->clt.config.bias_resistor = 2490;   // R36 = 2.49 kOhm
 	engineConfiguration->iat.adcChannel = EFI_ADC_15;       // PC5
+	engineConfiguration->iat.config.bias_resistor = 2490;   // R35 = 2.49 kOhm
 	engineConfiguration->vbattAdcChannel = EFI_ADC_14;      // PC4
 
 	// Bus CAN (carte fille WBO), Vitesse & Flex Fuel
@@ -24,9 +37,11 @@ static void customBoardDefaultConfiguration() {
 	engineConfiguration->binarySerialRxPin = Gpio::C11;
 	engineConfiguration->tunerStudioSerialSpeed = 115200;
 
-	// Alimentation & Démarrage
+	// Alimentation & Auto-maintien
 	engineConfiguration->ignitionKeyDigitalPin = Gpio::B12;
+	engineConfiguration->ignitionKeyDigitalPinMode = PI_DEFAULT;
 	engineConfiguration->mainRelayPin = Gpio::E0;
+	engineConfiguration->mainRelayPinMode = OM_DEFAULT;
 	engineConfiguration->fuelPumpPin = Gpio::D2;
 	engineConfiguration->tachOutputPin = Gpio::A8;
 
@@ -39,8 +54,9 @@ static void customBoardDefaultConfiguration() {
 	// Trigger
 	engineConfiguration->triggerInputPins[0] = Gpio::E11;
 
-	// Ralenti (Stepper)
+	// Ralenti (Stepper DRV8825 : NENBL actif bas)
 	engineConfiguration->stepperEnablePin = Gpio::D13;
+	engineConfiguration->stepperEnablePinMode = OM_INVERTED;
 	engineConfiguration->idle.stepperDirectionPin = Gpio::D14;
 	engineConfiguration->idle.stepperStepPin = Gpio::D12;
 
@@ -50,9 +66,6 @@ static void customBoardDefaultConfiguration() {
 }
 
 void setup_custom_board_overrides() {
-	// Déverrouillage matériel immédiat des buffers (PE8 / GLOBAL_ENABLE)
-	palSetPadMode(GPIOE, 8, PAL_MODE_OUTPUT_PUSHPULL);
-	palClearPad(GPIOE, 8);
-
+	custom_board_InitHardware = customBoardInitHardware;
 	custom_board_DefaultConfiguration = customBoardDefaultConfiguration;
 }
