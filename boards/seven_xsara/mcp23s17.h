@@ -40,3 +40,6 @@ bool mcp23s17IsAcConnActive();
 
 // Contrôle manuel du voyant diagnostic (GPB3) : -1 = auto (suit MIL rusEFI), 0 = OFF, 1 = ON
 void mcp23s17SetDiagLampOverride(int mode);
+
+// Encodage compact 31 bits (bits 0..7 = rawA, 8..15 = rawB, 16..30 = drapeaux, bit 31 = 0)
+uint32_t mcp23s17PackStatusWord(const Mcp23s17State& s);
