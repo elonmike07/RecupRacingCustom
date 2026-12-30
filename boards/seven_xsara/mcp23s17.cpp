@@ -5,6 +5,7 @@
 
 #include <ch.h>
 #include <hal.h>
+#include <cstddef>
 #include <type_traits>
 #include <utility>
 
@@ -68,12 +69,10 @@ constexpr bool NFAULT_ACTIVE_LOW         = true;
 constexpr bool NHOME_ACTIVE_LOW          = true;
 
 // Cadences et anti-rebond
-constexpr int     MCP_POLL_MS           = 20;
-constexpr int     MCP_RETRY_MS          = 250;
-constexpr uint8_t MCP_TICKS_PER_SEC_ON  = 50; // 50 x 20 ms = 1 s
-constexpr uint8_t MCP_TICKS_PER_SEC_OFF = 4;  //  4 x 250 ms = 1 s
-constexpr uint8_t HEALTH_CHECK_TICKS    = 50; // Contrôle registres config toutes les ~1 s
-constexpr uint8_t DEBOUNCE_TICKS        = 3;  // ~60 à 80 ms (3 ticks consécutifs après changement)
+constexpr uint32_t MCP_POLL_MS        = 20;
+constexpr uint32_t MCP_RETRY_MS       = 250;
+constexpr uint8_t  HEALTH_CHECK_TICKS = 50; // Contrôle registres config toutes les ~1 s
+constexpr uint8_t  DEBOUNCE_TICKS     = 3;  // ~60 à 80 ms (3 ticks consécutifs après changement)
 
 struct McpDebounce {
 	uint8_t daCounter;
@@ -140,8 +139,8 @@ static void mcpPublishToOutputChannels(T& out, uint32_t packed, uint32_t spiErro
 }
 
 static Mcp23s17State g_state = {};
-static volatile int g_diagLampOverride = -1; // -1 = auto, 0 = forcé OFF, 1 = forcé ON
-static volatile int g_mcpMonitorMode = 1;    // 0 = silencieux, 1 = auto sur changement, 2 = auto + toutes les ~1 s
+static volatile int  g_diagLampOverride  = -1;    // -1 = auto, 0 = forcé OFF, 1 = forcé ON
+static volatile bool g_mcpMonitorEnabled = false; // false = silencieux par défaut, true = uniquement sur changement
 static bool g_started = false;
 
 static THD_WORKING_AREA(waMcp23s17Thread, 1536);
@@ -345,13 +344,13 @@ static void mcpCommitState(const Mcp23s17State& local) {
 	g_state = local;
 	chSysUnlock();
 
-	if (engine != nullptr) {
-		mcpPublishToOutputChannels(
-			engine->outputChannels,
-			mcp23s17PackStatusWord(local),
-			local.spiErrors
-		);
-	}
+#if MCP_EXPORT_TO_TS_DEBUG
+	mcpPublishToOutputChannels(
+		engine->outputChannels,
+		mcp23s17PackStatusWord(local),
+		local.spiErrors
+	);
+#endif
 }
 
 static bool mcpStateChanged(const Mcp23s17State& a, const Mcp23s17State& b) {
@@ -395,7 +394,7 @@ static bool mcpHandleConfigDrift(Mcp23s17State& local, McpDebounce& db) {
 	mcpResetDebounce(db);
 	if (recovered) {
 		local.diagLampOn = restoreLamp;
-		if (g_mcpMonitorMode >= 1) {
+		if (g_mcpMonitorEnabled) {
 			efiPrintf("[MCP RST] err=%lu derive/reset config detecte -> reinit OK",
 				(unsigned long)local.spiErrors);
 		}
@@ -438,17 +437,11 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 	}
 	mcpCommitState(local);
 
-	if (g_mcpMonitorMode >= 1) {
-		mcpPrintCompact(local, "INIT");
-	}
-
 	Mcp23s17State prevState = local;
-	uint8_t printTick = 0;
 	uint8_t healthTick = 0;
 
 	while (true) {
-		int sleepMs = MCP_POLL_MS;
-		uint8_t ticksPerSecond = MCP_TICKS_PER_SEC_ON;
+		uint32_t sleepMs = MCP_POLL_MS;
 
 		if (!local.online) {
 			const int ovr = g_diagLampOverride;
@@ -463,7 +456,6 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 				mcpClearIoState(local);
 				mcpResetDebounce(db);
 				sleepMs = MCP_RETRY_MS;
-				ticksPerSecond = MCP_TICKS_PER_SEC_OFF;
 			}
 		}
 
@@ -486,7 +478,6 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 				if (!mcpVerifyConfig(local.diagLampOn)) {
 					if (!mcpHandleConfigDrift(local, db)) {
 						sleepMs = MCP_RETRY_MS;
-						ticksPerSecond = MCP_TICKS_PER_SEC_OFF;
 					}
 				}
 				if (local.online) {
@@ -505,19 +496,9 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 
 		mcpCommitState(local);
 
-		// Suivi automatique dans rusEFI Console -> Messages
-		const int mon = g_mcpMonitorMode;
-		if (mon >= 1 && mcpStateChanged(local, prevState)) {
-			printTick = 0;
+		// Envoi automatique uniquement sur changement d'état si mcpmon 1 est actif
+		if (g_mcpMonitorEnabled && mcpStateChanged(local, prevState)) {
 			mcpPrintCompact(local, "CHG");
-		} else if (mon == 2) {
-			printTick++;
-			if (printTick >= ticksPerSecond) {
-				printTick = 0;
-				mcpPrintCompact(local, "MON");
-			}
-		} else {
-			printTick = 0;
 		}
 		prevState = local;
 
@@ -532,12 +513,12 @@ static void cmdMcpStatus() {
 		s.online ? 1 : 0, (unsigned long)s.spiErrors, s.rawPortA, s.rawPortB, (unsigned long)packed);
 	if (!s.online) {
 		efiPrintf("  HORS LIGNE : etats I/O et retours STATUS invalides (mon=%d, ovr=%d)",
-			g_mcpMonitorMode, g_diagLampOverride);
+			g_mcpMonitorEnabled ? 1 : 0, g_diagLampOverride);
 		return;
 	}
 	efiPrintf("  Inputs: DA=%d AC_CONN=%d nHOME=%d | Lamp(GPB3)=%d (ovr=%d) | mon=%d",
 		s.pressostatDaActive ? 1 : 0, s.acConnActive ? 1 : 0, s.stepperAtHome ? 1 : 0,
-		s.diagLampOn ? 1 : 0, g_diagLampOverride, g_mcpMonitorMode);
+		s.diagLampOn ? 1 : 0, g_diagLampOverride, g_mcpMonitorEnabled ? 1 : 0);
 	efiPrintf("  Status(1=OK): INJ14=%d INJ23=%d nFAULT=%d TACHO=%d MIL_ST=%d MRLY=%d CAN=%d FP=%d ACRLY=%d",
 		s.faultInj14 ? 0 : 1,
 		s.faultInj23 ? 0 : 1,
@@ -556,11 +537,12 @@ static void cmdMcpLamp(int mode) {
 }
 
 static void cmdMcpMonitor(int mode) {
-	if (mode < 0 || mode > 2) {
-		mode = 1;
+	if (mode != 0 && mode != 1) {
+		efiPrintf("MCP23S17: usage mcpmon 0|1 (0=off, 1=sur changement d'etat)");
+		return;
 	}
-	g_mcpMonitorMode = mode;
-	efiPrintf("MCP23S17: monitor mode = %d (0=off, 1=on change, 2=periodic 1s)", mode);
+	g_mcpMonitorEnabled = (mode == 1);
+	efiPrintf("MCP23S17: monitor = %d (0=off, 1=sur changement d'etat)", mode);
 }
 
 void mcp23s17Start() {
@@ -573,7 +555,7 @@ void mcp23s17Start() {
 	addConsoleActionI("mcplamp", cmdMcpLamp);
 	addConsoleActionI("mcpmon", cmdMcpMonitor);
 
-	chThdCreateStatic(waMcp23s17Thread, sizeof(waMcp23s17Thread), NORMALPRIO, mcp23s17Thread, nullptr);
+	chThdCreateStatic(waMcp23s17Thread, sizeof(waMcp23s17Thread), static_cast<tprio_t>(NORMALPRIO - 1), mcp23s17Thread, nullptr);
 }
 
 Mcp23s17State mcp23s17GetState() {
