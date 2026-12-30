@@ -13,6 +13,7 @@
 // Configuration matérielle U16 (MCP23S17-E/SO) sur seven_xsara (Carte mere.pdf)
 // ============================================================================
 // SPI1 : SCK = PA5, MISO = PA6, MOSI = PA7, CS = PE3 (IO_CS), A0=A1=A2=GND
+// Contact clé (IGN_KEY_SENSE) : PB12 (PI_DEFAULT, pull-down R48 = 4.7 kΩ)
 
 // Laisser à 0 en usage rusEFI Console (évite d'écraser debugIntField1/2).
 // Passer à 1 (ou -DMCP_EXPORT_TO_TS_DEBUG=1 dans board.mk) pour TunerStudio custom.ini.
@@ -61,18 +62,23 @@ constexpr uint8_t MCP_IODIRB_VAL = static_cast<uint8_t>(~MCP_B_DIAG_LAMP_OUT); /
 constexpr uint8_t MCP_GPPUA_MASK = MCP_A_NC;
 constexpr uint8_t MCP_GPPUB_MASK = MCP_B_NC6 | MCP_B_NC7 | MCP_B_PRESSOSTAT_DA;
 
-// Polarités validées sur le faisceau Xsara 55 voies + PCB modifié
-constexpr bool PRESSOSTAT_DA_ACTIVE_HIGH = false; // Contact NO vers GND (R184 retirée, pont R37)
+// Polarités faisceau (PRESSOSTAT_DA laissé à false pendant ce test ; passer à true après contrôle C66)
+constexpr bool PRESSOSTAT_DA_ACTIVE_HIGH = false; // À passer à true si contact NF vers GND confirmé
 constexpr bool AC_CONN_ACTIVE_HIGH       = true;  // +11.5 V actif haut sur voie 50 (R238 = 10 kΩ)
 constexpr bool DIAG_LAMP_ACTIVE_HIGH     = true;  // GPB3=1 -> U21 met voie 9 à la masse
 constexpr bool NFAULT_ACTIVE_LOW         = true;
 constexpr bool NHOME_ACTIVE_LOW          = true;
 
-// Cadences et anti-rebond
-constexpr uint32_t MCP_POLL_MS        = 20;
-constexpr uint32_t MCP_RETRY_MS       = 250;
-constexpr uint8_t  HEALTH_CHECK_TICKS = 50; // Contrôle registres config toutes les ~1 s
-constexpr uint8_t  DEBOUNCE_TICKS     = 3;  // ~60 à 80 ms (3 ticks consécutifs après changement)
+// Cadences, mise en veille sur contact PB12 et anti-rebond
+constexpr uint32_t MCP_IGN_SLEEP_MS     = 100;  // Surveillance de PB12 contact coupé
+constexpr uint8_t  MCP_IGN_ON_TICKS     = 2;    // ~100 à 200 ms haut avant réveil MCP
+constexpr uint32_t MCP_IGN_OFF_DELAY_MS = 500;  // ~500 ms bas avant mise en veille (filtre creux démarreur)
+constexpr uint32_t MCP_POLL_MS          = 20;
+constexpr uint32_t MCP_RETRY_FAST_MS    = 250;
+constexpr uint32_t MCP_RETRY_SLOW_MS    = 2000; // Backoff si U16 ne répond pas malgré le contact ON
+constexpr uint8_t  MCP_FAST_RETRIES     = 3;
+constexpr uint8_t  HEALTH_CHECK_TICKS   = 50;   // Contrôle registres config toutes les ~1 s
+constexpr uint8_t  DEBOUNCE_TICKS       = 3;    // ~60 à 80 ms (3 ticks consécutifs après changement)
 
 struct McpDebounce {
 	uint8_t daCounter;
@@ -141,21 +147,58 @@ static void mcpPublishToOutputChannels(T& out, uint32_t packed, uint32_t spiErro
 static Mcp23s17State g_state = {};
 static volatile int  g_diagLampOverride  = -1;    // -1 = auto, 0 = forcé OFF, 1 = forcé ON
 static volatile bool g_mcpMonitorEnabled = false; // false = silencieux par défaut, true = uniquement sur changement
-static bool g_started = false;
+static volatile bool g_mcpSleeping       = true;  // true tant que contact PB12 = OFF
+static bool g_started    = false;
+static bool g_spiStarted = false;
 
 static THD_WORKING_AREA(waMcp23s17Thread, 1536);
+
+static inline bool isIgnKeyOn() {
+	return palReadPad(GPIOB, 12) == PAL_HIGH;
+}
+
+static void mcpEnableSpiPins() {
+	// CS à l'état haut avant passage en sortie pour éviter tout glitch bas
+	palSetPad(GPIOE, 3);
+	palSetPadMode(GPIOE, 3, PAL_MODE_OUTPUT_PUSHPULL | PAL_STM32_OSPEED_HIGHEST);
+	// SPI1 (PA5=SCK, PA6=MISO, PA7=MOSI) en AF5
+	palSetPadMode(GPIOA, 5, PAL_MODE_ALTERNATE(5) | PAL_STM32_OSPEED_HIGHEST);
+	palSetPadMode(GPIOA, 6, PAL_MODE_ALTERNATE(5) | PAL_STM32_OSPEED_HIGHEST);
+	palSetPadMode(GPIOA, 7, PAL_MODE_ALTERNATE(5) | PAL_STM32_OSPEED_HIGHEST);
+}
+
+static void mcpDisableSpiPins() {
+	// Haute impédance en veille pour éviter tout back-powering si U16 n'est plus alimenté
+	palSetPadMode(GPIOE, 3, PAL_MODE_INPUT);
+	palSetPadMode(GPIOA, 5, PAL_MODE_INPUT);
+	palSetPadMode(GPIOA, 6, PAL_MODE_INPUT);
+	palSetPadMode(GPIOA, 7, PAL_MODE_INPUT);
+}
 
 static inline uint8_t mcpLampToOlatb(bool on) {
 	const bool pinHigh = DIAG_LAMP_ACTIVE_HIGH ? on : !on;
 	return pinHigh ? MCP_B_DIAG_LAMP_OUT : 0x00;
 }
 
+// Appelle spiStart() une seule fois par phase active (contact ON)
 static inline void mcpBusLock() {
 	spiAcquireBus(&SPID1);
-	spiStart(&SPID1, &mcpSpiConfig);
+	if (!g_spiStarted) {
+		spiStart(&SPID1, &mcpSpiConfig);
+		g_spiStarted = true;
+	}
 }
 
 static inline void mcpBusUnlock() {
+	spiReleaseBus(&SPID1);
+}
+
+static void mcpStopSpi() {
+	spiAcquireBus(&SPID1);
+	if (g_spiStarted) {
+		spiStop(&SPID1);
+		g_spiStarted = false;
+	}
 	spiReleaseBus(&SPID1);
 }
 
@@ -240,7 +283,7 @@ static void mcpResetDebounce(McpDebounce& db) {
 	db.lastAcRaw = false;
 }
 
-// Efface tous les états I/O et défauts lorsque U16 est hors ligne (conserve spiErrors)
+// Efface tous les états I/O et défauts lorsque U16 est hors ligne ou en veille (conserve spiErrors)
 static void mcpClearIoState(Mcp23s17State& local) {
 	const uint32_t savedErrors = local.spiErrors;
 	local = {};
@@ -408,39 +451,102 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 	(void)arg;
 	chRegSetThreadName("mcp23s17");
 
-	// Met CS à l'état haut avant de passer la broche en sortie pour éviter tout glitch bas
-	palSetPad(GPIOE, 3);
-	palSetPadMode(GPIOE, 3, PAL_MODE_OUTPUT_PUSHPULL | PAL_STM32_OSPEED_HIGHEST);
-
-	// Laisse l'initialisation standard rusEFI (SPI/GPIO) se terminer
+	// Laisse l'initialisation standard rusEFI (GPIO / PB12) se terminer
 	chThdSleepMilliseconds(200);
 
-	// Configuration SPI1 (PA5=SCK, PA6=MISO, PA7=MOSI) en AF5
-	palSetPadMode(GPIOA, 5, PAL_MODE_ALTERNATE(5) | PAL_STM32_OSPEED_HIGHEST);
-	palSetPadMode(GPIOA, 6, PAL_MODE_ALTERNATE(5) | PAL_STM32_OSPEED_HIGHEST);
-	palSetPadMode(GPIOA, 7, PAL_MODE_ALTERNATE(5) | PAL_STM32_OSPEED_HIGHEST);
-
-	mcpInitSpiConfig();
-
 	Mcp23s17State local = {};
+	Mcp23s17State prevState = {};
 	McpDebounce db = {};
 
-	local.online = mcpInitChip(false);
-	if (!local.online) {
-		local.spiErrors = 1;
-	} else {
-		// Test voyant 1 seconde au démarrage
-		mcpSetDiagLampHw(true, local);
-		mcpCommitState(local);
-		chThdSleepMilliseconds(1000);
-		mcpSetDiagLampHw(false, local);
-	}
-	mcpCommitState(local);
-
-	Mcp23s17State prevState = local;
+	bool mcpActive = false;
+	uint8_t ignOnTicks = 0;
+	uint32_t ignOffMs = 0;
+	uint32_t lastSleepMs = 0;
 	uint8_t healthTick = 0;
+	uint8_t offlineRetries = 0;
 
 	while (true) {
+		// 1) Mode veille : tant que PB12 = 0, aucune activité sur SPI1 ni sur U16
+		if (!mcpActive) {
+			if (isIgnKeyOn()) {
+				ignOnTicks++;
+				if (ignOnTicks >= MCP_IGN_ON_TICKS) {
+					ignOnTicks = 0;
+					ignOffMs = 0;
+					lastSleepMs = 0;
+					healthTick = 0;
+					offlineRetries = 0;
+					mcpResetDebounce(db);
+
+					mcpEnableSpiPins();
+					mcpInitSpiConfig();
+					g_mcpSleeping = false;
+
+					if (g_mcpMonitorEnabled) {
+						efiPrintf("[MCP WAKE] contact ON (PB12=1) -> demarrage MCP");
+					}
+
+					local.online = mcpInitChip(false);
+					if (local.online) {
+						// Test voyant 1 seconde au réveil
+						mcpSetDiagLampHw(true, local);
+						mcpCommitState(local);
+						chThdSleepMilliseconds(1000);
+						mcpSetDiagLampHw(false, local);
+					} else {
+						local.spiErrors++;
+						offlineRetries = 1;
+					}
+
+					mcpCommitState(local);
+					prevState = local;
+					mcpActive = true;
+
+					const uint32_t initialSleep = local.online ? MCP_POLL_MS : MCP_RETRY_FAST_MS;
+					lastSleepMs = initialSleep;
+					chThdSleepMilliseconds(initialSleep);
+					continue;
+				}
+			} else {
+				ignOnTicks = 0;
+			}
+
+			chThdSleepMilliseconds(MCP_IGN_SLEEP_MS);
+			continue;
+		}
+
+		// 2) Détection coupure contact (temporisée pour tolérer les creux au démarreur)
+		if (isIgnKeyOn()) {
+			ignOffMs = 0;
+		} else {
+			ignOffMs += lastSleepMs;
+			if (ignOffMs >= MCP_IGN_OFF_DELAY_MS) {
+				if (local.online) {
+					mcpSetDiagLampHw(false, local);
+				}
+				mcpStopSpi();
+				mcpDisableSpiPins();
+				mcpClearIoState(local);
+				mcpResetDebounce(db);
+				mcpCommitState(local);
+				prevState = local;
+
+				g_mcpSleeping = true;
+				mcpActive = false;
+				ignOffMs = 0;
+				ignOnTicks = 0;
+				lastSleepMs = 0;
+
+				if (g_mcpMonitorEnabled) {
+					efiPrintf("[MCP SLEEP] contact OFF (PB12=0) -> mise en veille");
+				}
+
+				chThdSleepMilliseconds(MCP_IGN_SLEEP_MS);
+				continue;
+			}
+		}
+
+		// 3) Mode actif (contact ON)
 		uint32_t sleepMs = MCP_POLL_MS;
 
 		if (!local.online) {
@@ -450,12 +556,18 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 				local.online = true;
 				local.diagLampOn = restoreLamp;
 				healthTick = 0;
+				offlineRetries = 0;
 				mcpResetDebounce(db);
 			} else {
 				local.spiErrors++;
 				mcpClearIoState(local);
 				mcpResetDebounce(db);
-				sleepMs = MCP_RETRY_MS;
+				if (offlineRetries < MCP_FAST_RETRIES) {
+					offlineRetries++;
+					sleepMs = MCP_RETRY_FAST_MS;
+				} else {
+					sleepMs = MCP_RETRY_SLOW_MS;
+				}
 			}
 		}
 
@@ -477,7 +589,8 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 				healthTick = 0;
 				if (!mcpVerifyConfig(local.diagLampOn)) {
 					if (!mcpHandleConfigDrift(local, db)) {
-						sleepMs = MCP_RETRY_MS;
+						offlineRetries = 1;
+						sleepMs = MCP_RETRY_FAST_MS;
 					}
 				}
 				if (local.online) {
@@ -502,12 +615,18 @@ static THD_FUNCTION(mcp23s17Thread, arg) {
 		}
 		prevState = local;
 
+		lastSleepMs = sleepMs;
 		chThdSleepMilliseconds(sleepMs);
 	}
 }
 
 static void cmdMcpStatus() {
 	const Mcp23s17State s = mcp23s17GetState();
+	if (g_mcpSleeping) {
+		efiPrintf("MCP23S17: EN VEILLE (contact OFF / PB12=0) | spiErr=%lu | mon=%d ovr=%d",
+			(unsigned long)s.spiErrors, g_mcpMonitorEnabled ? 1 : 0, g_diagLampOverride);
+		return;
+	}
 	const uint32_t packed = mcp23s17PackStatusWord(s);
 	efiPrintf("MCP23S17: online=%d spiErr=%lu rawA=0x%02X rawB=0x%02X packed=0x%08lX",
 		s.online ? 1 : 0, (unsigned long)s.spiErrors, s.rawPortA, s.rawPortB, (unsigned long)packed);
