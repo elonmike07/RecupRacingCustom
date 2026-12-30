@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "board_overrides.h"
+#include "mcp23s17.h"
 
 Gpio getCommsLedPin() { return Gpio::Unassigned; }
 Gpio getRunningLedPin() { return Gpio::Unassigned; }
@@ -9,6 +10,17 @@ static void customBoardInitHardware() {
 	// Déverrouillage matériel des buffers U8/U14/U19 (PE8 / GLOBAL_ENABLE actif bas)
 	palSetPadMode(GPIOE, 8, PAL_MODE_OUTPUT_PUSHPULL);
 	palClearPad(GPIOE, 8);
+
+	// Démarrage du pilote MCP23S17 (U16 sur SPI1)
+	mcp23s17Start();
+}
+
+static void customBoardConfigOverrides() {
+	// Verrouillage du bus SPI1 dédié au MCP23S17 (U16)
+	engineConfiguration->is_enabled_spi_1 = true;
+	engineConfiguration->spi1sckPin = Gpio::A5;
+	engineConfiguration->spi1misoPin = Gpio::A6;
+	engineConfiguration->spi1mosiPin = Gpio::A7;
 }
 
 static void customBoardDefaultConfiguration() {
@@ -37,7 +49,7 @@ static void customBoardDefaultConfiguration() {
 	engineConfiguration->binarySerialRxPin = Gpio::C11;
 	engineConfiguration->tunerStudioSerialSpeed = 115200;
 
-	// Alimentation & Auto-maintien
+	// Alimentation & Auto-maintien (R192 = 10 kOhm sur PB12)
 	engineConfiguration->ignitionKeyDigitalPin = Gpio::B12;
 	engineConfiguration->ignitionKeyDigitalPinMode = PI_DEFAULT;
 	engineConfiguration->mainRelayPin = Gpio::E0;
@@ -60,12 +72,22 @@ static void customBoardDefaultConfiguration() {
 	engineConfiguration->idle.stepperDirectionPin = Gpio::D14;
 	engineConfiguration->idle.stepperStepPin = Gpio::D12;
 
-	// Climatisation
+	// Climatisation (AC_CONN voie 50 ponté sur AC_SW voie 5 -> PA4)
 	engineConfiguration->acSwitch = Gpio::A4;
+	engineConfiguration->acSwitchMode = PI_DEFAULT;
 	engineConfiguration->acRelayPin = Gpio::E1;
+	engineConfiguration->acRelayPinMode = OM_DEFAULT; // Passer à OM_INVERTED si relais de coupure PSA
+
+	// Purge canister (PE2 -> U19 -> U12 VNLD5090 -> voie 24 X1) via Generic PWM 1
+	// La table reste à 0 % par défaut (vanne fermée) tant qu'elle n'est pas réglée dans TunerStudio
+	engineConfiguration->gppwm[0].pin = Gpio::E2;
+	engineConfiguration->gppwm[0].pwmFrequency = 30;    // ~20-30 Hz typique (0 = tout-ou-rien)
+	engineConfiguration->gppwm[0].dutyIfError = 0;      // 0 % (fermée) en cas de défaut capteur
+	engineConfiguration->gppwm[0].loadAxis = GPPWM_Map;
 }
 
 void setup_custom_board_overrides() {
 	custom_board_InitHardware = customBoardInitHardware;
+	custom_board_ConfigOverrides = customBoardConfigOverrides;
 	custom_board_DefaultConfiguration = customBoardDefaultConfiguration;
 }

@@ -1,3 +1,2 @@
 #define ts_show_software_knock true
-#define ts_show_software_knock true
 #define ts_show_ign_key_switch true
