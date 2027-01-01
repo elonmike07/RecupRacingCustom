@@ -9,6 +9,10 @@ DDEFS += -DSTM32_ADC_USE_ADC3=TRUE
 DDEFS += -DHAL_USE_SPI=TRUE
 DDEFS += -DSTM32_SPI_USE_SPI1=TRUE
 
+# Port série secondaire TunerStudio sur USART3 (ESP32 : PC10=TX, PC11=RX)
+DDEFS += -DSTM32_SERIAL_USE_USART3=TRUE
+DDEFS += -DTS_SECONDARY_UxART_PORT=SD3
+
 # Libère PD14 (utilisé par stepperDirectionPin dans board_configuration.cpp)
 DDEFS += -DLED_CRITICAL_ERROR_BRAIN_PIN=Gpio::Unassigned
 
